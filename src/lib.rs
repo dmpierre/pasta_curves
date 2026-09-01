@@ -19,6 +19,7 @@ extern crate std;
 #[macro_use]
 mod macros;
 mod curves;
+mod sp1_pallas;
 mod fields;
 
 pub mod arithmetic;

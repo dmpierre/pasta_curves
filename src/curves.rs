@@ -28,7 +28,7 @@ use crate::arithmetic::{Coordinates, CurveAffine, CurveExt};
 
 macro_rules! new_curve_impl {
     (($($privacy:tt)*), $name:ident, $name_affine:ident, $iso:ident, $base:ident, $scalar:ident,
-     $curve_id:literal, $a_raw:expr, $b_raw:expr, $curve_type:ident) => {
+     $curve_id:literal, $a_raw:expr, $b_raw:expr, $curve_type:ident, $mul_fn:path) => {
         /// Represents a point in the projective coordinate space.
         #[derive(Copy, Clone, Debug)]
         #[cfg_attr(feature = "repr-c", repr(C))]
@@ -39,6 +39,19 @@ macro_rules! new_curve_impl {
         }
 
         impl $name {
+            /// Raw projective coordinates, for crate-internal fast paths.
+            #[doc(hidden)]
+            pub(crate) fn coords_raw(&self) -> ($base, $base, $base) {
+                (self.x, self.y, self.z)
+            }
+
+            /// Builds a point from affine coordinates, skipping the curve check. The
+            /// caller must have obtained them from a valid point.
+            #[doc(hidden)]
+            pub(crate) fn from_affine_raw(x: $base, y: $base) -> Self {
+                $name { x, y, z: $base::one() }
+            }
+
             const fn curve_constant_a() -> $base {
                 $base::from_raw($a_raw)
             }
@@ -208,6 +221,12 @@ macro_rules! new_curve_impl {
             }
 
             fn to_affine(&self) -> Self::AffineRepr {
+                // A point that came from `from_bytes`/`to_curve` already has z = 1, and
+                // inverting 1 costs a full exponentiation. Only the structural question
+                // "is this already normalised" is branched on, never a coordinate value.
+                if bool::from(self.z.ct_eq(&$base::one())) {
+                    return $name_affine { x: self.x, y: self.y };
+                }
                 let zinv = self.z.invert().unwrap_or($base::zero());
                 let zinv2 = zinv.square();
                 let x = self.x * zinv2;
@@ -461,13 +480,12 @@ macro_rules! new_curve_impl {
             }
         }
 
-        #[allow(clippy::suspicious_arithmetic_impl)]
-        impl<'a, 'b> Mul<&'b $scalar> for &'a $name {
-            type Output = $name;
-
-            fn mul(self, other: &'b $scalar) -> Self::Output {
-                // TODO: make this faster
-
+        impl $name {
+            /// Portable constant-time double-and-add. Kept as the fallback for curves
+            /// with no precompile, and as the reference the accelerated path must match.
+            #[doc(hidden)]
+            pub(crate) fn mul_portable(&self, other: &$scalar) -> $name {
+                let self_ = self;
                 let mut acc = $name::identity();
 
                 // This is a simple double-and-add implementation of point
@@ -488,10 +506,19 @@ macro_rules! new_curve_impl {
                     .skip(1)
                 {
                     acc = acc.double();
-                    acc = $name::conditional_select(&acc, &(acc + self), bit);
+                    acc = $name::conditional_select(&acc, &(acc + self_), bit);
                 }
 
                 acc
+            }
+        }
+
+        #[allow(clippy::suspicious_arithmetic_impl)]
+        impl<'a, 'b> Mul<&'b $scalar> for &'a $name {
+            type Output = $name;
+
+            fn mul(self, other: &'b $scalar) -> Self::Output {
+                $mul_fn(self, other)
             }
         }
 
@@ -955,7 +982,8 @@ new_curve_impl!(
     "pallas",
     [0, 0, 0, 0],
     [5, 0, 0, 0],
-    special_a0_b5
+    special_a0_b5,
+    crate::sp1_pallas::mul
 );
 new_curve_impl!(
     (pub),
@@ -967,7 +995,8 @@ new_curve_impl!(
     "vesta",
     [0, 0, 0, 0],
     [5, 0, 0, 0],
-    special_a0_b5
+    special_a0_b5,
+    Eq::mul_portable
 );
 new_curve_impl!(
     (pub(crate)),
@@ -984,7 +1013,8 @@ new_curve_impl!(
         0x18354a2eb0ea8c9c,
     ],
     [1265, 0, 0, 0],
-    general
+    general,
+    IsoEp::mul_portable
 );
 new_curve_impl!(
     (pub(crate)),
@@ -1001,7 +1031,8 @@ new_curve_impl!(
         0x267f9b2ee592271a,
     ],
     [1265, 0, 0, 0],
-    general
+    general,
+    IsoEq::mul_portable
 );
 
 impl Ep {

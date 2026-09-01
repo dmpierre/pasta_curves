@@ -105,6 +105,34 @@ impl ConditionallySelectable for Fq {
     }
 }
 
+/// R^-1 = 2^-256 mod m, as a plain integer (not in Montgomery form): the correction
+/// factor that turns the precompile's plain product back into a Montgomery product.
+#[cfg(all(target_os = "zkvm", target_vendor = "succinct"))]
+const R_INV: [u64; 4] = [0x6119a3dd8e1a6f7f, 0xc68de1279dc601eb, 0x5790be58c050df13, 0x1f7a89dd17647953];
+
+/// `x <- (x * y) mod m`, in place.
+///
+/// `syscall_uint256_mulmod` writes its result over the first operand and reads the
+/// second operand and the modulus from one contiguous 8-limb buffer — the layout
+/// `sp1-zkvm`'s `sys_bigint` builds by hand.
+#[cfg(all(target_os = "zkvm", target_vendor = "succinct"))]
+#[inline]
+// The crate denies unsafe_code; calling a syscall is inherently unsafe, so this one
+// function opts out. The pointers below are to local stack arrays of exactly the
+// lengths the syscall reads and writes.
+#[allow(unsafe_code)]
+fn sp1_mulmod(x: &mut [u64; 4], y: &[u64; 4]) {
+    let mut y_and_modulus = [0u64; 8];
+    y_and_modulus[..4].copy_from_slice(y);
+    y_and_modulus[4..].copy_from_slice(&MODULUS.0);
+    unsafe {
+        sp1_lib::syscall_uint256_mulmod(
+            x as *mut [u64; 4],
+            y_and_modulus.as_ptr() as *const [u64; 4],
+        );
+    }
+}
+
 /// Constant representing the modulus
 /// q = 0x40000000000000000000000000000000224698fc0994a8dd8c46eb2100000001
 const MODULUS: Fq = Fq([
@@ -304,14 +332,35 @@ impl Fq {
     /// Converts from an integer represented in little endian
     /// into its (congruent) `Fq` representation.
     pub const fn from_raw(val: [u64; 4]) -> Self {
-        (&Fq(val)).mul(&R2)
+        // Not `mul`: that is not a const fn on the zkVM target, where it is a syscall.
+        let u = (&Fq(val)).mul_unreduced(&R2);
+        Fq::montgomery_reduce(u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7])
     }
 
     /// Squares this element.
+    #[cfg(not(all(target_os = "zkvm", target_vendor = "succinct")))]
     #[cfg_attr(not(feature = "uninline-portable"), inline)]
     pub const fn square(&self) -> Fq {
         let u = self.square_unreduced();
         Fq::montgomery_reduce(u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7])
+    }
+
+    /// Squares this element.
+    ///
+    /// Same two `uint256_mulmod` syscalls as [`Fq::mul`], with `self` as both operands.
+    /// The portable version is cheaper than a general multiply — squaring lets you halve
+    /// the limb products — but on SP1 both collapse to the same pair of syscalls, so the
+    /// specialisation has nothing left to buy.
+    ///
+    /// This matters more than it looks: `invert` is `pow_vartime(p - 2)` and `sqrt` is
+    /// another exponentiation, so a single inversion is ~255 squarings.
+    #[cfg(all(target_os = "zkvm", target_vendor = "succinct"))]
+    #[inline]
+    pub fn square(&self) -> Fq {
+        let mut acc = self.0;
+        sp1_mulmod(&mut acc, &self.0);
+        sp1_mulmod(&mut acc, &R_INV);
+        Fq(acc)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -363,10 +412,30 @@ impl Fq {
     }
 
     /// Multiplies `rhs` by `self`, returning the result.
+    #[cfg(not(all(target_os = "zkvm", target_vendor = "succinct")))]
     #[cfg_attr(not(feature = "uninline-portable"), inline)]
     pub const fn mul(&self, rhs: &Self) -> Self {
         let u = self.mul_unreduced(rhs);
         Fq::montgomery_reduce(u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7])
+    }
+
+    /// Multiplies `rhs` by `self`, returning the result.
+    ///
+    /// On SP1 the schoolbook product plus Montgomery reduction — a few hundred proven
+    /// RISC-V instructions — collapses into two `uint256_mulmod` syscalls. Two, not one,
+    /// because the precompile multiplies plain integers while both operands are
+    /// Montgomery representatives: `(aR)(bR) = abR^2`, so a second multiply by `R^-1`
+    /// brings the result back to the `abR` this representation expects.
+    ///
+    /// Not a `const fn`, unlike the portable version: a syscall cannot run at compile
+    /// time. Const callers inside this crate use `mul_unreduced` directly.
+    #[cfg(all(target_os = "zkvm", target_vendor = "succinct"))]
+    #[inline]
+    pub fn mul(&self, rhs: &Self) -> Self {
+        let mut acc = self.0;
+        sp1_mulmod(&mut acc, &rhs.0);
+        sp1_mulmod(&mut acc, &R_INV);
+        Fq(acc)
     }
 
     /// Subtracts `rhs` from `self`, returning the result.
